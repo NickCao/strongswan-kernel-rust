@@ -11,7 +11,7 @@ serde = { version = "1", features = ["derive"] }
 num_enum = "0.7.6"
 bitflags = { version = "2", features = ["serde"] }
 thiserror = "2"
-zeroize = "1.8"
+zeroize = "1.9"
 tarpc = { version = "0.38", features = ["serde-transport-bincode", "unix"] }
 tokio = { version = "1", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
 tokio-util = { version = "0.7", features = ["rt"] }
