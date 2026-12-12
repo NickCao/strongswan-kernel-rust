@@ -74,16 +74,24 @@ impl LinuxInterfaces {
         link.name.strip_prefix(&self.prefix)?.parse().ok()
     }
 
-    fn observed(&self, link: &Link, master: Option<String>) -> ObservedInterface<InterfaceHandle> {
-        ObservedInterface {
-            handle: InterfaceHandle::from_link(link, self.id(link)),
-            config: link.xfrm_if_id.map(|if_id| InterfaceConfig {
+    fn observed(
+        &self,
+        link: &Link,
+        master: Option<Option<String>>,
+    ) -> ObservedInterface<InterfaceHandle> {
+        let config = match (link.xfrm_if_id, link.xfrm_link, master) {
+            (Some(if_id), 0, Some(master)) => Some(InterfaceConfig {
                 if_id,
                 mtu: link.mtu,
                 master,
                 up: link.flags.contains(LinkFlags::Up),
                 multicast: link.flags.contains(LinkFlags::Multicast),
             }),
+            _ => None,
+        };
+        ObservedInterface {
+            handle: InterfaceHandle::from_link(link, self.id(link)),
+            config,
         }
     }
 
@@ -121,25 +129,21 @@ impl InterfaceKernel for LinuxInterfaces {
 
     async fn list(&mut self) -> io::Result<Vec<ObservedInterface<InterfaceHandle>>> {
         let links = self.net.links().await?;
-        links
+        Ok(links
             .iter()
             .filter(|link| link.group == self.group)
             .map(|link| {
-                let master = if link.master != 0 && link.xfrm_if_id.is_some() {
-                    Some(
-                        links
-                            .iter()
-                            .find(|other| other.index == link.master)
-                            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENODEV))?
-                            .name
-                            .clone(),
-                    )
+                let master = if link.master == 0 {
+                    Some(None)
                 } else {
-                    None
+                    links
+                        .iter()
+                        .find(|other| other.index == link.master)
+                        .map(|other| Some(other.name.clone()))
                 };
-                Ok(self.observed(link, master))
+                self.observed(link, master)
             })
-            .collect()
+            .collect())
     }
 
     async fn get(
@@ -152,16 +156,13 @@ impl InterfaceKernel for LinuxInterfaces {
         if link.group != self.group {
             return Ok(None);
         }
-        let master = if link.master != 0 && link.xfrm_if_id.is_some() {
-            Some(
-                self.net
-                    .link(link.master)
-                    .await?
-                    .ok_or_else(|| io::Error::from_raw_os_error(libc::ENODEV))?
-                    .name,
-            )
+        let master = if link.master == 0 {
+            Some(None)
         } else {
-            None
+            self.net
+                .link(link.master)
+                .await?
+                .map(|other| Some(other.name))
         };
         Ok(Some(self.observed(&link, master)))
     }
@@ -188,9 +189,9 @@ impl InterfaceKernel for LinuxInterfaces {
             .await?
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENODEV))?;
         let message = self.settings(spec, handle.index)?;
-        if current.xfrm_if_id.is_none() {
-            // Linux cannot change an interface's kind. Replacement is a
-            // backend implementation detail of updating this logical object.
+        if current.xfrm_if_id.is_none() || current.xfrm_link != 0 {
+            // Linux cannot change an interface's kind, and replacing an
+            // underlay-bound XFRM link clears IFLA_XFRM_LINK reliably.
             self.delete(handle).await?;
             self.create(spec).await?;
             return Ok(());

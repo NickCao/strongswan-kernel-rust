@@ -19,6 +19,7 @@ use std::{
 
 // Leave room for RPC error delivery within the client's ten-second deadline.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const DUMP_RETRIES: usize = 5;
 
 pub(crate) fn transport_failed(error: &io::Error) -> bool {
     matches!(
@@ -103,9 +104,26 @@ impl Netlink {
         if self.failed.load(Ordering::Acquire) {
             return Err(io::Error::from_raw_os_error(libc::EPIPE));
         }
-        let result = tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(message))
-            .await
-            .unwrap_or_else(|_| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)));
+        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        // Read-only dumps can hit NLM_F_DUMP_INTR under concurrent churn; retry
+        // within the same request deadline. Mutations are never replayed.
+        let attempts = if message.flags.contains(NlmF::DUMP) {
+            DUMP_RETRIES
+        } else {
+            1
+        };
+        let mut result = Err(io::Error::from_raw_os_error(libc::EINTR));
+        for _ in 0..attempts {
+            result = tokio::time::timeout_at(deadline, self.exchange(message))
+                .await
+                .unwrap_or_else(|_| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)));
+            if !result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+            {
+                break;
+            }
+        }
         // A timed-out mutation may already have reached the kernel. Do not
         // reuse this transport or automatically replay the operation.
         if result.as_ref().is_err_and(transport_failed) {

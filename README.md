@@ -116,7 +116,7 @@ Import this flake's `nixosModules.default`, then enable
 | `mtu` | `1400` | Tunnel MTU, 1280–65535. |
 | `interfaceNamePrefix` | `"ranet"` | 1–7 ASCII letters, digits, underscores or hyphens. |
 | `interfaceGroup` | `17227` | Reserved nonzero numeric Linux link group. |
-| `masterDevice` | `"gravity"` | Existing master interface for tunnel links. |
+| `masterDevice` | `"gravity"` | Existing master interface for tunnel links, or `null` for none. |
 
 The module requires its master device to exist before the first SA or trap policy is
 installed. For example, create a VRF using systemd-networkd:
@@ -463,9 +463,10 @@ RPC dispatch, event delivery and reconciliation scheduling into modules.
 
 The daemon and protocol crate forbid unsafe Rust. The plugin's unsafe code
 implements strongSwan's C ABI and calls its host functions. SA keys cross the
-private socket and remain in in-memory audit snapshots; queries do not return
-them. Core dumps are disabled in the daemon. Serialization and Netlink buffers
-are not guaranteed to be wiped.
+private socket; audit snapshots replace raw keys with per-instance keyed
+digests and zeroize the key buffers, and queries do not return them. Core dumps
+are disabled in the daemon. Serialization and Netlink buffers are not
+guaranteed to be wiped.
 
 ## License and origin
 

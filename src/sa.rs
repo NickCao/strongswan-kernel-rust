@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Immutable SA lifecycle. Established SAs are never repaired or recreated:
 //! loss or configuration drift retires them and asks the IKE owner to recover.
+use crate::error::{is_missing, missing};
 use crate::model::{Endpoint, SaConfig, SaId};
 use crate::rpc_api::KernelFeatures;
 pub use crate::rpc_api::SaUsage;
@@ -9,13 +10,6 @@ use std::{
     io,
     net::IpAddr,
 };
-
-pub fn is_missing(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
-}
-fn missing() -> io::Error {
-    io::Error::from_raw_os_error(libc::ENOENT)
-}
 
 /// Installation input. Keys are used only for first installation, including
 /// completion of a larval reservation; they are never replayed by an audit.
@@ -186,21 +180,41 @@ impl<K: SaKernel> Sas<K> {
         Ok(())
     }
     pub async fn query(&mut self, id: &SaId) -> io::Result<SaUsage> {
-        if !self.contains(id) {
+        let key = id.key();
+        if !self.installed.contains_key(&key) {
             return Err(missing());
         }
-        Ok(self.kernel.get(id).await?.usage)
+        let current = self.kernel.get(id).await?;
+        if current.state != SaState::Installed || current.handle.id().key() != key {
+            return Err(missing());
+        }
+        Ok(current.usage)
     }
     pub async fn remove(&mut self, id: &SaId) -> io::Result<()> {
         // Desired state is removed even if native deletion fails. Future
         // inventories retry deletion without restoring this SA's ownership.
-        self.installed.remove(&id.key());
-        self.reservations.remove(&Reservation::from(id));
-        match self.kernel.get(id).await {
-            Ok(current) => self.kernel.delete(&current.handle).await,
-            Err(error) if is_missing(&error) => Ok(()),
-            Err(error) => Err(error),
+        let key = id.key();
+        let reservation = Reservation::from(id);
+        let was_installed = self.installed.remove(&key).is_some();
+        let was_reserved = self.reservations.remove(&reservation);
+        if !was_installed && !was_reserved {
+            return Ok(());
         }
+        let current = match self.kernel.get(id).await {
+            Ok(current) => current,
+            Err(error) if is_missing(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let observed = current.handle.id().key();
+        let matches = match current.state {
+            SaState::Installed => was_installed && observed == key,
+            SaState::Larval => was_reserved && Reservation::from(&observed) == reservation,
+            SaState::Acquiring => false,
+        };
+        if !matches || self.installed.contains_key(&observed) {
+            return Ok(());
+        }
+        self.kernel.delete(&current.handle).await
     }
     /// Return whether the event belongs to a currently installed SA. Removing
     /// desired state on hard expiry suppresses a second audit notification.
@@ -323,10 +337,17 @@ mod tests {
                 .collect())
         }
         async fn get(&mut self, id: &SaId) -> io::Result<ObservedSa<Handle, u32>> {
+            let target = id.key();
             self.list()
                 .await?
                 .into_iter()
-                .find(|current| current.handle.id() == &id.key())
+                .find(|current| {
+                    let observed = current.handle.id();
+                    observed.dst == target.dst
+                        && observed.spi == target.spi
+                        && observed.proto == target.proto
+                        && observed.mark == target.mark
+                })
                 .ok_or_else(missing)
         }
         async fn create(&mut self, spec: &SaSpec<'_>) -> io::Result<ObservedSa<Handle, u32>> {
@@ -508,5 +529,51 @@ mod tests {
         assert!(sas.contains(&new));
         sas.clear().await.unwrap();
         assert!(sas.is_empty() && sas.kernel.objects.is_empty());
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn stale_remove_and_query_do_not_affect_replacement_sharing_native_key() {
+        let (first, data) = fixture();
+        let mut replacement = first.clone();
+        replacement.src = Endpoint::new("192.0.2.9".parse().unwrap(), 13000);
+        replacement.if_id = 42;
+        let mut sas = Sas::new(MemoryKernel::default());
+        sas.install(&first, &data).await.unwrap();
+        assert!(sas.expire(&first, true));
+        sas.kernel.objects.remove(&first.key());
+        sas.install(&replacement, &data).await.unwrap();
+        // A stale teardown for the retired SA must not delete the replacement
+        // that reused (dst, spi, proto, family, mark) with another src/if_id.
+        sas.remove(&first).await.unwrap();
+        assert!(sas.contains(&replacement));
+        assert!(sas.kernel.objects.contains_key(&replacement.key()));
+
+        // Even while still tracked under `first`, an external replacement at
+        // the native lookup key must neither answer query() nor be deleted.
+        sas.installed.insert(
+            first.key(),
+            DesiredSa {
+                config: data.reqid,
+                created_at: 10,
+            },
+        );
+        assert_eq!(
+            sas.query(&first).await.unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        sas.remove(&first).await.unwrap();
+        assert!(sas.contains(&replacement));
+        assert!(sas.kernel.objects.contains_key(&replacement.key()));
+
+        // Larval reservations have if_id = 0 in the kernel and can still be
+        // removed by an SA ID carrying the eventual interface binding.
+        let mut larval = first.clone();
+        larval.spi = sas
+            .allocate(larval.src, larval.dst, 50, 0xd0000000, 0xdfffffff)
+            .await
+            .unwrap();
+        assert_eq!(sas.kernel.objects.len(), 2);
+        sas.remove(&larval).await.unwrap();
+        assert_eq!(sas.kernel.objects.len(), 1);
+        assert!(sas.kernel.objects.contains_key(&replacement.key()));
     }
 }

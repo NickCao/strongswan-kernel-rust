@@ -5,27 +5,26 @@
 use super::{
     iptfs,
     netlink::{Message, Netlink, NlFamily, NlmF, Reply},
-    policy::LinuxPolicies,
 };
+use crate::error::{invalid, is_missing, missing, unsupported};
+use crate::policy::{Policies, PolicyKernel};
 use crate::rpc_api::{DscpCopy, EncryptionAlgorithm, IntegrityAlgorithm, KernelFeatures};
-use crate::sa::{is_missing, ObservedSa, SaHandle as _, SaKernel, SaSpec, SaState, SaUsage, Sas};
-use crate::{backend::rpc_selector, error::invalid, model::*, policy::Policies, rpc_api as rpc};
+use crate::sa::{ObservedSa, SaHandle as _, SaKernel, SaSpec, SaState, SaUsage, Sas};
+use crate::{backend::rpc_selector, model::*, rpc_api as rpc};
 use netlink_packet_core::{DefaultNla, Emitable, Nla, NlasIterator, Parseable};
 use netlink_packet_xfrm::{self as packet, XfrmAttrs as Attr, XfrmMessage};
-use rustix::net::ipproto;
-use std::io;
+use std::{
+    collections::hash_map::RandomState,
+    hash::{BuildHasher, Hasher},
+    io,
+};
 
 // Linux 6.10 added this attribute; use the packet crate's extension mechanism
 // until it has a dedicated variant. Values are XFRM_SA_DIR_IN/OUT.
 const SA_DIR: u16 = 33;
+const ESP: u8 = libc::IPPROTO_ESP as u8;
 pub const NEWSA: u16 = packet::XFRM_MSG_NEWSA;
 
-pub(super) fn missing() -> io::Error {
-    io::Error::from_raw_os_error(libc::ENOENT)
-}
-fn unsupported() -> io::Error {
-    io::Error::from_raw_os_error(libc::EOPNOTSUPP)
-}
 pub(super) fn monotonic_use_time(time: u64) -> io::Result<u64> {
     if time == 0 {
         return Ok(0);
@@ -36,7 +35,9 @@ pub(super) fn monotonic_use_time(time: u64) -> io::Result<u64> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| invalid())?
         .as_secs();
-    Ok((monotonic.tv_sec as u64).saturating_sub(wall.saturating_sub(time)))
+    Ok((monotonic.tv_sec as u64)
+        .saturating_sub(wall.saturating_sub(time))
+        .max(1))
 }
 pub(super) fn message(flags: NlmF, value: &XfrmMessage) -> Message {
     Message::new(value.message_type(), flags, value)
@@ -92,21 +93,19 @@ pub(super) fn selector_ts(selector: &packet::Selector, source: bool) -> io::Resu
             selector.dport_mask,
         )
     };
-    let (port, mask) = if [ipproto::ICMP, ipproto::ICMPV6]
-        .iter()
-        .any(|protocol| protocol.as_raw().get() == u32::from(selector.proto))
-    {
-        (
-            (selector.sport << 8) | selector.dport,
-            if selector.sport_mask | selector.dport_mask != 0 {
-                u16::MAX
-            } else {
-                0
-            },
-        )
-    } else {
-        (port, mask)
-    };
+    let (port, mask) =
+        if [libc::IPPROTO_ICMP as u8, libc::IPPROTO_ICMPV6 as u8].contains(&selector.proto) {
+            (
+                (selector.sport << 8) | selector.dport,
+                if selector.sport_mask | selector.dport_mask != 0 {
+                    u16::MAX
+                } else {
+                    0
+                },
+            )
+        } else {
+            (port, mask)
+        };
     Ts::from_subnet(
         host(selector.family, *address, 0)?,
         prefix,
@@ -116,7 +115,11 @@ pub(super) fn selector_ts(selector: &packet::Selector, source: bool) -> io::Resu
     )
 }
 fn algorithm(name: &str) -> io::Result<[u8; packet::XFRM_ALG_NAME_LEN]> {
-    if name.is_empty() || name.len() >= packet::XFRM_ALG_NAME_LEN || !name.is_ascii() {
+    if name.is_empty()
+        || name.len() >= packet::XFRM_ALG_NAME_LEN
+        || !name.is_ascii()
+        || name.contains('\0')
+    {
         return Err(unsupported());
     }
     let mut bytes = [0; packet::XFRM_ALG_NAME_LEN];
@@ -165,28 +168,47 @@ fn int_algorithm(id: IntegrityAlgorithm) -> Option<(&'static str, Option<u32>)> 
     })
 }
 
+fn kernel_version(release: &str) -> (u32, u32) {
+    let mut parts = release.trim().split('.').map(|part| {
+        part.split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|digits| digits.parse::<u32>().ok())
+            .unwrap_or(0)
+    });
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+
 pub struct LinuxSas {
     socket: Netlink,
     pub sa_dir: bool,
     pub lastused: bool,
     iptfs: rpc::IptfsConfig,
+    key_hashers: [RandomState; 2],
 }
 impl LinuxSas {
     pub async fn new(iptfs: rpc::IptfsConfig) -> io::Result<Self> {
         // The service's ProcSubset=pid sandbox hides global /proc files.
         let uname = rustix::system::uname();
         let release = uname.release().to_str().map_err(io::Error::other)?;
-        let mut parts = release
-            .trim()
-            .split('.')
-            .map(|s| s.parse::<u32>().unwrap_or(0));
-        let version = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+        let version = kernel_version(release);
         Ok(Self {
             socket: Netlink::new(NlFamily::Xfrm).await?,
             sa_dir: version >= (6, 10),
             lastused: version >= (6, 2),
             iptfs,
+            key_hashers: [RandomState::new(), RandomState::new()],
         })
+    }
+    fn fingerprint_key(&self, key: &mut Vec<u8>) {
+        let mut digest = Vec::with_capacity(20);
+        digest.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        for state in &self.key_hashers {
+            let mut hasher = state.build_hasher();
+            hasher.write(key);
+            digest.extend_from_slice(&hasher.finish().to_le_bytes());
+        }
+        rpc::zeroize_bytes(key);
+        *key = digest;
     }
     fn feature_flags(&self) -> KernelFeatures {
         KernelFeatures::ESP_V3_TFC
@@ -207,11 +229,7 @@ impl LinuxSas {
         min: u32,
         max: u32,
     ) -> io::Result<u32> {
-        if src.family() != dst.family()
-            || proto != ipproto::ESP.as_raw().get() as u8
-            || min == 0
-            || min > max
-        {
+        if src.family() != dst.family() || proto != ESP || min == 0 || min > max {
             return Err(invalid());
         }
         let request = XfrmMessage::AllocSpi(packet::state::AllocSpiMessage {
@@ -485,7 +503,7 @@ impl LinuxSas {
         let created_at = info.lifetime_cur.add_time;
         let supported = state == SaState::Installed
             && iptfs::observed_mode(info.mode).is_some()
-            && id.proto == ipproto::ESP.as_raw().get() as u8;
+            && id.proto == ESP;
         // Keep static settings only. The kernel's canonical representation
         // resolves algorithm aliases/default ICV lengths at first installation.
         // Subsequent inventories never change that desired snapshot.
@@ -494,14 +512,29 @@ impl LinuxSas {
         sa.user_sa_info.seq = 0;
         sa.nlas.retain_mut(|attr| match attr {
             // AUTH is a redundant compatibility copy of AUTH_TRUNC in dumps.
-            Attr::AuthenticationAlg(_)
-            | Attr::ReplayState(_)
+            Attr::AuthenticationAlg(alg) => {
+                rpc::zeroize_bytes(&mut alg.alg_key);
+                false
+            }
+            Attr::ReplayState(_)
             | Attr::LastUsed(_)
             | Attr::LifetimeBytes(_)
             | Attr::ReplayThreshold(_)
             | Attr::EventTimeThreshold(_)
             | Attr::MappingTimeThreshold(_)
             | Attr::Pad() => false,
+            Attr::EncryptionAlg(alg) => {
+                self.fingerprint_key(&mut alg.alg_key);
+                true
+            }
+            Attr::EncryptionAlgAead(alg) => {
+                self.fingerprint_key(&mut alg.alg_key);
+                true
+            }
+            Attr::AuthenticationAlgTrunc(alg) => {
+                self.fingerprint_key(&mut alg.alg_key);
+                true
+            }
             Attr::ReplayStateEsn(replay) => {
                 replay.seq = 0;
                 replay.oseq = 0;
@@ -534,16 +567,14 @@ impl crate::sa::SaHandle for SaHandle {
     }
 }
 
-/// Static canonical settings only. No Debug implementation: this includes keys.
+/// Static canonical settings only; cryptographic keys are replaced with
+/// per-instance keyed digests rather than retained in plaintext.
 #[derive(PartialEq, Eq)]
 pub struct Configuration(packet::state::ModifyMessage);
 
 fn native_request(id: &SaId) -> packet::state::DelGetMessage {
     let mut nlas = id_attrs(id.mark, 0);
-    if ![ipproto::ESP, ipproto::AH, ipproto::COMP]
-        .iter()
-        .any(|protocol| protocol.as_raw().get() == u32::from(id.proto))
-    {
+    if ![ESP, libc::IPPROTO_AH as u8, libc::IPPROTO_COMP as u8].contains(&id.proto) {
         nlas.push(Attr::SrcAddr(packet::Address::from_ip(&id.src.address)));
     }
     packet::state::DelGetMessage {
@@ -593,7 +624,7 @@ impl SaKernel for LinuxSas {
         &mut self,
         spec: &SaSpec<'_>,
     ) -> io::Result<ObservedSa<SaHandle, Configuration>> {
-        if spec.id.proto != ipproto::ESP.as_raw().get() as u8 || spec.id.if_id == 0 {
+        if spec.id.proto != ESP || spec.id.if_id == 0 {
             return Err(unsupported());
         }
         let mut request = self.sa_message(spec.id, spec.config)?;
@@ -659,10 +690,10 @@ fn nonzero(v: u64) -> u64 {
 }
 
 /// Return the notification and the interface ID released by a hard expiry.
-pub fn event(
+pub fn event<S: SaKernel, P: PolicyKernel>(
     message: &Reply,
-    sas: &mut Sas<LinuxSas>,
-    policies: &Policies<LinuxPolicies>,
+    sas: &mut Sas<S>,
+    policies: &Policies<P>,
 ) -> io::Result<Option<(rpc::Event, Option<u32>)>> {
     let bytes = &message.payload;
     let event = match message.kind {
@@ -748,12 +779,10 @@ pub fn event(
             let spi = mapping.id.spi;
             let family = mapping.id.family;
             let dst = host(family, mapping.id.daddr, 0)?;
-            if mapping.id.proto != ipproto::ESP.as_raw().get() as u8
-                || !sas.ids().any(|id| {
-                    id.dst.address == dst.address
-                        && id.spi == spi
-                        && id.proto == ipproto::ESP.as_raw().get() as u8
-                })
+            if mapping.id.proto != ESP
+                || !sas
+                    .ids()
+                    .any(|id| id.dst.address == dst.address && id.spi == spi && id.proto == ESP)
             {
                 return Ok(None);
             }
@@ -795,7 +824,7 @@ mod tests {
             nlas: vec![
                 Attr::EncryptionAlgAead(packet::AlgAead {
                     alg_name: algorithm("rfc4106(gcm(aes))").unwrap(),
-                    alg_key: vec![0; 20],
+                    alg_key: vec![0xab; 20],
                     alg_key_len: 160,
                     alg_icv_len: 128,
                 }),
@@ -809,6 +838,22 @@ mod tests {
             ],
         };
         let expected = backend.observe(sa.clone()).unwrap().config;
+        let stored_key = expected
+            .as_ref()
+            .unwrap()
+            .0
+            .nlas
+            .iter()
+            .find_map(|attr| match attr {
+                Attr::EncryptionAlgAead(alg) => Some(alg.alg_key.as_slice()),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(
+            stored_key,
+            [0xab_u8; 20].as_slice(),
+            "audit snapshots must not retain plaintext SA keys"
+        );
         let mut running = sa.clone();
         running.user_sa_info.lifetime_cur.bytes = 1000;
         running.user_sa_info.lifetime_cur.packets = 10;
@@ -847,5 +892,175 @@ mod tests {
             }
             assert!(backend.observe(drifted).unwrap().config != expected);
         }
+    }
+
+    #[test]
+    fn kernel_version_parses_standard_and_rc_releases() {
+        assert_eq!(kernel_version("6.14.0"), (6, 14));
+        assert_eq!(kernel_version("6.14-rc1"), (6, 14));
+        assert_eq!(kernel_version("6.12.118+deb13-amd64"), (6, 12));
+        assert_eq!(kernel_version("6.2-custom"), (6, 2));
+        assert_eq!(kernel_version("5.15"), (5, 15));
+        assert_eq!(kernel_version(""), (0, 0));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mapping_event_decodes_kernel_wire_format_and_filters_untracked_sas() {
+        struct MockHandle(SaId);
+        impl crate::sa::SaHandle for MockHandle {
+            fn id(&self) -> &SaId {
+                &self.0
+            }
+        }
+        struct MockSaKernel;
+        impl SaKernel for MockSaKernel {
+            type Handle = MockHandle;
+            type Config = ();
+            fn features(&self) -> KernelFeatures {
+                KernelFeatures::empty()
+            }
+            async fn allocate(
+                &mut self,
+                _: &Endpoint,
+                _: &Endpoint,
+                _: u8,
+                _: u32,
+                _: u32,
+            ) -> io::Result<u32> {
+                unimplemented!()
+            }
+            async fn list(&mut self) -> io::Result<Vec<ObservedSa<Self::Handle, Self::Config>>> {
+                unimplemented!()
+            }
+            async fn get(
+                &mut self,
+                _: &SaId,
+            ) -> io::Result<ObservedSa<Self::Handle, Self::Config>> {
+                unimplemented!()
+            }
+            async fn create(
+                &mut self,
+                spec: &SaSpec<'_>,
+            ) -> io::Result<ObservedSa<Self::Handle, Self::Config>> {
+                Ok(ObservedSa {
+                    handle: MockHandle(spec.id.key()),
+                    state: SaState::Installed,
+                    config: Some(()),
+                    created_at: 1,
+                    usage: SaUsage::default(),
+                })
+            }
+            async fn delete(&mut self, _: &Self::Handle) -> io::Result<()> {
+                unimplemented!()
+            }
+            async fn flush(&mut self) -> io::Result<()> {
+                unimplemented!()
+            }
+        }
+        struct MockPolicyHandle;
+        impl crate::policy::PolicyHandle for MockPolicyHandle {
+            fn id(&self) -> Option<&crate::policy::PolicyKey> {
+                None
+            }
+        }
+        struct MockPolicyKernel;
+        impl PolicyKernel for MockPolicyKernel {
+            type Handle = MockPolicyHandle;
+            async fn list(
+                &mut self,
+            ) -> io::Result<Vec<crate::policy::ObservedPolicy<Self::Handle>>> {
+                unimplemented!()
+            }
+            async fn get(
+                &mut self,
+                _: &crate::policy::PolicyKey,
+            ) -> io::Result<crate::policy::ObservedPolicy<Self::Handle>> {
+                unimplemented!()
+            }
+            async fn create(&mut self, _: &crate::policy::PolicySpec) -> io::Result<Self::Handle> {
+                unimplemented!()
+            }
+            async fn update(
+                &mut self,
+                _: &Self::Handle,
+                _: &crate::policy::PolicySpec,
+            ) -> io::Result<()> {
+                unimplemented!()
+            }
+            async fn delete(&mut self, _: &Self::Handle) -> io::Result<()> {
+                unimplemented!()
+            }
+        }
+
+        let id = SaId {
+            src: Endpoint::new("192.0.2.1".parse().unwrap(), 13000),
+            dst: Endpoint::new("192.0.2.2".parse().unwrap(), 13000),
+            spi: 0x10203,
+            proto: ESP,
+            mark: Mark::default(),
+            if_id: 41,
+        };
+        let config = SaConfig {
+            reqid: 42,
+            acquire_sequence: 0,
+            mode: IpsecMode::Tunnel,
+            src_selectors: None,
+            dst_selectors: None,
+            interface: None,
+            encryption: rpc::Algorithm {
+                id: EncryptionAlgorithm::AesGcmIcv16,
+                name: String::new(),
+                key: vec![0; 20],
+            },
+            integrity: rpc::Algorithm {
+                id: IntegrityAlgorithm::Undefined,
+                name: String::new(),
+                key: Vec::new(),
+            },
+            lifetime: None,
+            replay_window: 128,
+            ipcomp: IpcompTransform::None,
+            cpi: 0,
+            cpu: u32::MAX,
+            hw_offload: HwOffload::No,
+            security_label: None,
+            esn: true,
+            udp_encapsulation: true,
+            output_mark: Mark::default(),
+            tfc: 0,
+            copy_df: true,
+            copy_ecn: true,
+            copy_dscp: DscpCopy::OutOnly,
+            iptfs_dont_fragment: false,
+            forward_icmp: false,
+            initiator: false,
+            inbound: true,
+            update: false,
+        };
+        let mut sas = Sas::new(MockSaKernel);
+        let policies = Policies::new(MockPolicyKernel);
+        let mut payload = vec![0u8; 64];
+        let header = sa_id(&id);
+        assert_eq!(header.buffer_len(), 24);
+        header.emit(&mut payload[..24]);
+        payload[44..48].copy_from_slice(&[192, 0, 2, 99]);
+        payload[62..64].copy_from_slice(&45001u16.to_be_bytes());
+        let reply = Reply {
+            kind: packet::XFRM_MSG_MAPPING,
+            payload,
+        };
+        assert_eq!(event(&reply, &mut sas, &policies).unwrap(), None);
+        sas.install(&id, &config).await.unwrap();
+        assert_eq!(
+            event(&reply, &mut sas, &policies).unwrap(),
+            Some((
+                rpc::Event::Mapping(rpc::Mapping {
+                    spi: 0x10203,
+                    destination: Endpoint::new("192.0.2.2".parse().unwrap(), 0),
+                    remote: Endpoint::new("192.0.2.99".parse().unwrap(), 45001),
+                }),
+                None,
+            ))
+        );
     }
 }

@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-pub fn invalid() -> std::io::Error {
-    std::io::Error::from_raw_os_error(libc::EINVAL)
+use std::io;
+
+pub fn invalid() -> io::Error {
+    io::Error::from_raw_os_error(libc::EINVAL)
 }
-pub fn unsupported() -> std::io::Error {
-    std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)
+pub fn unsupported() -> io::Error {
+    io::Error::from_raw_os_error(libc::EOPNOTSUPP)
+}
+pub fn missing() -> io::Error {
+    io::Error::from_raw_os_error(libc::ENOENT)
+}
+pub fn is_missing(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }

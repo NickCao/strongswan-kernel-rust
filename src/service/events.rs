@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Kernel notifications, event buffering and coalesced client wakeups.
-use super::{Service, Session};
+use super::{Service, Session, ROUTE_GROUPS, XFRM_GROUPS};
 use crate::{
     backend::Backend,
-    linux::{netlink::Notifications, xfrm},
+    linux::{
+        netlink::{Netlink, NlFamily, Notifications},
+        xfrm,
+    },
     rpc_api::{Error, Event, Result},
 };
 use neli::consts::rtnl::Rtm;
@@ -46,12 +49,10 @@ impl Service {
                 let mut guard = self.watch.lock().await;
                 if let Some(watch) = guard.as_mut() {
                     let session = &watch.session;
-                    if session.closed.load(Ordering::Acquire)
-                        || !session.connected.load(Ordering::Acquire)
-                    {
+                    if !session.is_active() {
                         return None;
                     }
-                    let roam = session.roam.load(Ordering::Relaxed) != 0;
+                    let roam = session.roam.load(Ordering::Acquire) != 0;
                     if !watch.notified
                         && (!watch.receiver.is_empty() || roam && Instant::now() >= watch.next_roam)
                     {
@@ -81,7 +82,7 @@ impl Service {
         let mut guard = self.watch.lock().await;
         let watch = guard.as_mut().ok_or(Error::InvalidSession)?;
         let session = &watch.session;
-        if !session.connected.load(Ordering::Acquire) || session.closed.load(Ordering::Acquire) {
+        if !session.is_active() {
             return Err(Error::InvalidSession);
         }
         watch.notified = false;
@@ -92,7 +93,7 @@ impl Service {
         };
         if Instant::now() >= watch.next_roam {
             watch.next_roam = Instant::now() + ROAM_DELAY;
-            let changes = session.roam.swap(0, Ordering::Relaxed);
+            let changes = session.roam.swap(0, Ordering::AcqRel);
             if changes != 0 {
                 batch.push(Event::Roam {
                     address_changed: changes & ADDRESS_CHANGED != 0,
@@ -104,6 +105,18 @@ impl Service {
     }
 }
 
+fn record_network_change(session: &Session, address_changed: bool) {
+    let change = if address_changed {
+        session.network_changed.store(true, Ordering::Release);
+        ADDRESS_CHANGED
+    } else {
+        ROUTE_CHANGED
+    };
+    if session.roam.fetch_or(change, Ordering::AcqRel) == 0 {
+        session.event_wakeup.notify_one();
+    }
+}
+
 pub(super) async fn run(session: Arc<Session>, xfrm: bool, mut notifications: Notifications) {
     while let Some(notification) = notifications.next().await {
         if session.closed.load(Ordering::Acquire) {
@@ -111,6 +124,34 @@ pub(super) async fn run(session: Arc<Session>, xfrm: bool, mut notifications: No
         }
         let r = match notification {
             Ok(reply) => reply,
+            Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
+                let kind = if xfrm { "XFRM" } else { "network" };
+                eprintln!("kernel-daemon: {kind} notification buffer overrun; resubscribing");
+                if xfrm {
+                    let _ = session.repair_wakeup.try_send(());
+                } else {
+                    record_network_change(&session, true);
+                }
+                let (family, groups) = if xfrm {
+                    (NlFamily::Xfrm, XFRM_GROUPS)
+                } else {
+                    (NlFamily::Route, ROUTE_GROUPS)
+                };
+                match Netlink::subscribe(family, groups).await {
+                    Ok((socket, replacement)) => {
+                        if !session.replace_event_socket(xfrm, socket) {
+                            return;
+                        }
+                        notifications = replacement;
+                        continue;
+                    }
+                    Err(error) => {
+                        eprintln!("kernel-daemon: {kind} resubscribe: {error}");
+                        session.fail();
+                        return;
+                    }
+                }
+            }
             Err(error) => {
                 eprintln!(
                     "kernel-daemon: {} notification: {error}",
@@ -124,17 +165,11 @@ pub(super) async fn run(session: Arc<Session>, xfrm: bool, mut notifications: No
             // A routing daemon can send thousands of notifications per second.
             // Keep one pending roam update, retaining address/link changes,
             // instead of queueing a separate IKE-wide job for every route.
-            let kind = Rtm::from(r.kind);
-            let change = match kind {
-                Rtm::Newlink | Rtm::Dellink | Rtm::Newaddr | Rtm::Deladdr => {
-                    session.network_changed.store(true, Ordering::Release);
-                    ADDRESS_CHANGED
-                }
-                _ => ROUTE_CHANGED,
-            };
-            if session.roam.fetch_or(change, Ordering::Relaxed) == 0 {
-                session.event_wakeup.notify_one();
-            }
+            let address_changed = matches!(
+                Rtm::from(r.kind),
+                Rtm::Newlink | Rtm::Dellink | Rtm::Newaddr | Rtm::Deladdr
+            );
+            record_network_change(&session, address_changed);
             continue;
         }
         if matches!(
@@ -160,8 +195,10 @@ pub(super) async fn run(session: Arc<Session>, xfrm: bool, mut notifications: No
             let Backend { sas, policies, .. } = &mut *backend;
             let result = xfrm::event(&r, sas, policies);
             if let Ok(Some((_, Some(if_id)))) = &result {
-                if let Err(e) = backend.cleanup_interface(*if_id).await {
-                    eprintln!("kernel-daemon: interface cleanup: {e}");
+                if let Err(error) = backend.cleanup_interface(*if_id).await {
+                    if session.report_error("interface cleanup", &error) {
+                        return;
+                    }
                 }
             }
             result
@@ -208,7 +245,7 @@ mod tests {
             let mut guard = service.watch.lock().await;
             let watch = guard.as_mut().unwrap();
             watch.next_roam = Instant::now() + Duration::from_millis(150);
-            watch.session.roam.store(ROUTE_CHANGED, Ordering::Relaxed);
+            watch.session.roam.store(ROUTE_CHANGED, Ordering::Release);
             watch.session.clone()
         };
         session.event_wakeup.notify_one();

@@ -360,12 +360,17 @@ impl Daemon {
         let directory = tempfile::tempdir().unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let path = directory.path().join("kernel.sock");
+        let notify_path = directory.path().join("notify.sock");
+        let notify = std::os::unix::net::UnixDatagram::bind(&notify_path).unwrap();
+        notify
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
         let log = File::create(directory.path().join("daemon.log")).unwrap();
         let process = Command::new(env!("CARGO_BIN_EXE_charon-kernel-daemon"))
             .arg("--socket")
             .arg(&path)
             .args(args)
-            .env_remove("NOTIFY_SOCKET")
+            .env("NOTIFY_SOCKET", &notify_path)
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(log)
             .spawn()
@@ -376,7 +381,25 @@ impl Daemon {
             directory,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !daemon.path.exists() {
+        let mut buf = [0u8; 256];
+        loop {
+            match notify.recv(&mut buf) {
+                Ok(n)
+                    if std::str::from_utf8(&buf[..n])
+                        .is_ok_and(|s| s.lines().any(|l| l == "READY=1")) =>
+                {
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => panic!("failed reading daemon readiness: {error}"),
+            }
             assert!(
                 daemon.process.try_wait().unwrap().is_none(),
                 "daemon exited during startup: {}",
@@ -384,9 +407,9 @@ impl Daemon {
             );
             assert!(
                 Instant::now() < deadline,
-                "daemon did not create its socket"
+                "daemon did not report READY=1: {}",
+                daemon.log()
             );
-            thread::sleep(Duration::from_millis(20));
         }
         daemon
     }

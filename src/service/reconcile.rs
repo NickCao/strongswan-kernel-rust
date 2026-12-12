@@ -2,10 +2,7 @@
 //! Coalesced repairs and periodic audits, serialized with session mutations.
 use super::Session;
 use crate::rpc_api::{Event, Expiry};
-use std::{
-    sync::{atomic::Ordering, Arc},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use tokio::{sync::mpsc::Receiver, time::Instant};
 
@@ -15,7 +12,7 @@ const AUDIT_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) async fn run(session: Arc<Session>, mut wakeup: Receiver<()>) {
     let mut next_audit = Instant::now() + AUDIT_INTERVAL;
     let mut next_repair = next_audit;
-    while session.connected.load(Ordering::Acquire) && !session.closed.load(Ordering::Acquire) {
+    while session.is_active() {
         match tokio::time::timeout_at(next_repair.min(next_audit), wakeup.recv()).await {
             Ok(Some(())) => {
                 // Bound the delay even during continuous SA/policy updates.
@@ -32,14 +29,13 @@ pub(super) async fn run(session: Arc<Session>, mut wakeup: Receiver<()>) {
         // Keep this lock through inventory, retirement and policy/link repairs.
         // Install/delete/rekey requests use this same lock.
         let mut backend = session.backend.lock().await;
-        if !session.connected.load(Ordering::Acquire) || session.closed.load(Ordering::Acquire) {
+        if !session.is_active() {
             break;
         }
         match backend.reconcile_sas().await {
             Ok(changes) => {
                 if let Some(error) = changes.cleanup_error {
-                    eprintln!("kernel-daemon: SA cleanup: {error}");
-                    if session.fail_on_transport_error(&error) {
+                    if session.report_error("SA cleanup", &error) {
                         return;
                     }
                 }
@@ -62,24 +58,21 @@ pub(super) async fn run(session: Arc<Session>, mut wakeup: Receiver<()>) {
                 }
             }
             Err(error) => {
-                eprintln!("kernel-daemon: SA inventory: {error}");
-                if session.fail_on_transport_error(&error) {
+                if session.report_error("SA inventory", &error) {
                     return;
                 }
             }
         }
         if Instant::now() >= next_audit {
             if let Err(error) = backend.reconcile_interfaces().await {
-                eprintln!("kernel-daemon: interface reconciliation: {error}");
-                if session.fail_on_transport_error(&error) {
+                if session.report_error("interface reconciliation", &error) {
                     return;
                 }
             }
             next_audit = Instant::now() + AUDIT_INTERVAL;
         }
         if let Err(error) = backend.policies.reconcile().await {
-            eprintln!("kernel-daemon: policy reconciliation: {error}");
-            if session.fail_on_transport_error(&error) {
+            if session.report_error("policy reconciliation", &error) {
                 return;
             }
         }

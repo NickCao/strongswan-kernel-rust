@@ -20,6 +20,22 @@ use std::{
     },
 };
 
+// Linux rtnetlink.h multicast group bitmasks: 1 << (RTNLGRP_* - 1).
+pub(super) const ROUTE_GROUPS: u32 = (1 << 0) // RTNLGRP_LINK (1)
+    | (1 << 4) // RTNLGRP_IPV4_IFADDR (5)
+    | (1 << 6) // RTNLGRP_IPV4_ROUTE (7)
+    | (1 << 7) // RTNLGRP_IPV4_RULE (8)
+    | (1 << 8) // RTNLGRP_IPV6_IFADDR (9)
+    | (1 << 10) // RTNLGRP_IPV6_ROUTE (11)
+    | (1 << 18); // RTNLGRP_IPV6_RULE (19)
+
+// Linux xfrm.h multicast group bitmasks: 1 << (XFRMNLGRP_* - 1).
+pub(super) const XFRM_GROUPS: u32 = (1 << 0) // XFRMNLGRP_ACQUIRE (1)
+    | (1 << 1) // XFRMNLGRP_EXPIRE (2)
+    | (1 << 2) // XFRMNLGRP_SA (3)
+    | (1 << 3) // XFRMNLGRP_POLICY (4)
+    | (1 << 7); // XFRMNLGRP_MAPPING (8)
+
 pub struct Server {
     active: tokio::sync::Mutex<Option<Arc<Session>>>,
     stopping: AtomicBool,
@@ -92,12 +108,30 @@ pub struct Session {
     event_sockets: Mutex<Option<[Netlink; 2]>>,
 }
 impl Session {
+    pub(super) fn is_active(&self) -> bool {
+        self.connected.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire)
+    }
     fn fail_on_transport_error(&self, error: &io::Error) -> bool {
         let failed = crate::linux::netlink::transport_failed(error);
         if failed {
             self.fail();
         }
         failed
+    }
+    pub(super) fn report_error(&self, context: &str, error: &io::Error) -> bool {
+        eprintln!("kernel-daemon: {context}: {error}");
+        self.fail_on_transport_error(error)
+    }
+    pub(super) fn replace_event_socket(&self, xfrm: bool, socket: Netlink) -> bool {
+        let mut sockets = self.event_sockets.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(sockets) = sockets.as_mut() else {
+            return false;
+        };
+        sockets[usize::from(xfrm)] = socket;
+        true
     }
     fn fail(&self) {
         if self.connected.swap(false, Ordering::AcqRel) {
@@ -172,10 +206,10 @@ impl Service {
             .clone()
             .ok_or(Error::InvalidSession)?;
         let mut backend = session.backend.lock().await;
-        if !session.connected.load(Ordering::Acquire) || session.closed.load(Ordering::Acquire) {
+        if !session.is_active() {
             return Err(Error::InvalidSession);
         }
-        if session.network_changed.swap(false, Ordering::Acquire) {
+        if session.network_changed.swap(false, Ordering::AcqRel) {
             backend.net.invalidate();
         }
         let result = operation(&mut backend).await;
@@ -198,8 +232,7 @@ impl Service {
                 return Err(invalid());
             }
             // Subscribe before discovery so startup changes remain observable.
-            let (route_socket, route) =
-                Netlink::subscribe(NlFamily::Route, 1 | 0x10 | 0x100 | 0x40 | 0x400).await?;
+            let (route_socket, route) = Netlink::subscribe(NlFamily::Route, ROUTE_GROUPS).await?;
             let mut backend = Backend::new(
                 self.server.prefix.clone(),
                 self.server.master_device.clone(),
@@ -211,8 +244,7 @@ impl Service {
             backend.policies.reconcile().await?;
             backend.sas.clear().await?;
             backend.reconcile_interfaces().await?;
-            let (xfrm_socket, xfrm) =
-                Netlink::subscribe(NlFamily::Xfrm, 1 | 2 | 4 | 8 | 128).await?;
+            let (xfrm_socket, xfrm) = Netlink::subscribe(NlFamily::Xfrm, XFRM_GROUPS).await?;
             let features = backend.sas.features();
             let (tx, rx) = tokio::sync::mpsc::channel(256);
             let (repair_wakeup, repair_receiver) = tokio::sync::mpsc::channel(1);
@@ -227,7 +259,8 @@ impl Service {
                 network_changed: AtomicBool::new(false),
                 repair_wakeup,
                 control: self.socket.try_clone()?,
-                event_sockets: Mutex::new(Some([xfrm_socket, route_socket])),
+                // Indexed by usize::from(xfrm): 0 = route, 1 = xfrm.
+                event_sockets: Mutex::new(Some([route_socket, xfrm_socket])),
             });
             Ok((session, rx, features, xfrm, route, repair_receiver))
         };
@@ -247,6 +280,7 @@ impl Service {
         self.request(move |backend| {
             Box::pin(async move {
                 backend.close().await?;
+                let mut active = connection.server.active.lock().await;
                 connection
                     .control
                     .lock()
@@ -254,7 +288,7 @@ impl Service {
                     .as_ref()
                     .unwrap()
                     .stop_workers();
-                *connection.server.active.lock().await = None;
+                *active = None;
                 Ok(())
             })
         })

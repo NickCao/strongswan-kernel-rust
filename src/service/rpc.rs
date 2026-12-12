@@ -32,7 +32,7 @@ impl Kernel for Service {
     ) -> Result<u32> {
         self.request(|backend| {
             Box::pin(async move {
-                if protocol != 50 {
+                if protocol != libc::IPPROTO_ESP as u8 {
                     return Err(unsupported());
                 }
                 let (src, dst) = (

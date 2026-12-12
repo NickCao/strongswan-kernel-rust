@@ -32,8 +32,12 @@ pub unsafe extern "C" fn kernel_rust_plugin_create() -> *mut ffi::plugin_t {
         return ptr::null_mut();
     }
     // SAFETY: charon initializes lib/settings/processor before this entry point.
-    let Ok(config) = (unsafe { host::config() }) else {
-        return ptr::null_mut();
+    let config = match unsafe { host::config() } {
+        Ok(config) => config,
+        Err(_) => {
+            crate::log("invalid plugin or charon.iptfs configuration");
+            return ptr::null_mut();
+        }
     };
     let client = match Client::connect(&config) {
         Ok(session) => session,

@@ -141,8 +141,12 @@ impl<Id: fmt::Debug> fmt::Debug for Algorithm<Id> {
 }
 impl<Id> Drop for Algorithm<Id> {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.key);
+        zeroize_bytes(&mut self.key);
     }
+}
+
+pub fn zeroize_bytes(bytes: &mut Vec<u8>) {
+    zeroize::Zeroize::zeroize(bytes);
 }
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LifetimeLimit {

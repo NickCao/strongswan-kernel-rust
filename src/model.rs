@@ -52,8 +52,10 @@ impl Ts {
         })
     }
 }
-pub fn network(host: &Endpoint, prefix: u8) -> Endpoint {
-    Endpoint::new(IpNet::new(host.address, prefix).unwrap().network(), 0)
+pub fn network(host: &Endpoint, prefix: u8) -> Option<Endpoint> {
+    IpNet::new(host.address, prefix)
+        .ok()
+        .map(|subnet| Endpoint::new(subnet.network(), 0))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -2,7 +2,11 @@
 // Network semantics ported from kernel_netlink_net.c, Copyright secunet
 // Security Networks AG, Martin Willi, Tobias Brunner and contributors.
 use super::netlink::{Message, Netlink, NlFamily, NlmF, Reply};
-use crate::{error::invalid, model::*, rpc_api::AddressTypes};
+use crate::{
+    error::{invalid, missing},
+    model::*,
+    rpc_api::AddressTypes,
+};
 use netlink_packet_core::{
     parse_string, parse_u32, Emitable, Nla, NlasIterator, ParseableParametrized,
 };
@@ -14,6 +18,9 @@ use netlink_packet_route::{
 };
 use std::{io, sync::Arc};
 
+// include/uapi/linux/if_link.h
+const IFLA_XFRM_LINK: u16 = 1;
+
 #[derive(Clone, Debug)]
 pub struct Link {
     pub index: u32,
@@ -23,6 +30,7 @@ pub struct Link {
     pub master: u32,
     pub group: u32,
     pub xfrm_if_id: Option<u32>,
+    pub xfrm_link: u32,
 }
 impl Link {
     fn parse(payload: &[u8]) -> io::Result<Self> {
@@ -35,6 +43,7 @@ impl Link {
             master: 0,
             group: 0,
             xfrm_if_id: None,
+            xfrm_link: 0,
         };
         // Walk attribute framing, decoding only the fields consumed by this
         // daemon. AF_SPEC, statistics, VF data and other kinds' nested settings
@@ -52,14 +61,16 @@ impl Link {
                 libc::IFLA_GROUP => {
                     link.group = parse_u32(attr.value()).map_err(io::Error::other)?
                 }
-                libc::IFLA_LINKINFO => link.xfrm_if_id = Self::xfrm_id(attr.value())?,
+                libc::IFLA_LINKINFO => {
+                    (link.xfrm_if_id, link.xfrm_link) = Self::xfrm_info(attr.value())?;
+                }
                 _ => (),
             }
         }
         Ok(link)
     }
 
-    fn xfrm_id(payload: &[u8]) -> io::Result<Option<u32>> {
+    fn xfrm_info(payload: &[u8]) -> io::Result<(Option<u32>, u32)> {
         let mut xfrm = false;
         let mut data = None;
         for attr in NlasIterator::new(payload) {
@@ -74,18 +85,20 @@ impl Link {
             }
         }
         if !xfrm {
-            return Ok(None);
+            return Ok((None, 0));
         }
-        let mut id = 0;
+        let (mut id, mut underlay) = (0, 0);
         if let Some(data) = data {
             for attr in NlasIterator::new(data.value()) {
                 let attr = attr.map_err(io::Error::other)?;
                 if attr.kind() == InfoXfrm::IfId(0).kind() {
                     id = parse_u32(attr.value()).map_err(io::Error::other)?;
+                } else if attr.kind() == IFLA_XFRM_LINK {
+                    underlay = parse_u32(attr.value()).map_err(io::Error::other)?;
                 }
             }
         }
-        Ok(Some(id))
+        Ok((Some(id), underlay))
     }
 }
 #[derive(Clone, Debug)]
@@ -96,6 +109,16 @@ pub struct AddressEntry {
     pub flags: AddressFlags,
     pub index: u32,
 }
+impl AddressEntry {
+    fn is_usable(&self) -> bool {
+        self.scope < u8::from(AddressScope::Link)
+            && !self.host.address.is_loopback()
+            && !self.host.is_link_local()
+            && !self.flags.intersects(
+                AddressFlags::Dadfailed | AddressFlags::Deprecated | AddressFlags::Tentative,
+            )
+    }
+}
 struct Snapshot {
     links: Vec<Link>,
     addresses: Vec<AddressEntry>,
@@ -104,9 +127,6 @@ pub struct Network {
     socket: Netlink,
     pub config: SessionConfig,
     snapshot: Option<Arc<Snapshot>>,
-}
-fn absent() -> io::Error {
-    io::Error::from_raw_os_error(libc::ENOENT)
 }
 fn route_host(address: RouteAddress) -> io::Result<Endpoint> {
     let ip = match address {
@@ -263,16 +283,7 @@ impl Network {
                 let Some(link) = snapshot.links.iter().find(|l| l.index == a.index) else {
                     return false;
                 };
-                if link.xfrm_if_id.is_some()
-                    || a.scope >= u8::from(AddressScope::Link)
-                    || a.host.address.is_loopback()
-                    || a.host.is_link_local()
-                    || a.flags.intersects(
-                        AddressFlags::Dadfailed
-                            | AddressFlags::Deprecated
-                            | AddressFlags::Tentative,
-                    )
-                {
+                if link.xfrm_if_id.is_some() || !a.is_usable() {
                     return false;
                 }
                 (self.config.usable(&link.name) || which.contains(AddressTypes::IGNORED))
@@ -287,18 +298,14 @@ impl Network {
             .addresses
             .iter()
             .filter_map(|a| {
-                let link = snapshot.links.iter().find(|l| {
-                    l.index == a.index
-                        && l.flags.contains(LinkFlags::Up)
-                        && self.config.usable(&l.name)
-                })?;
-                if link.xfrm_if_id.is_some()
-                    || a.scope >= u8::from(AddressScope::Host)
-                    || a.prefix == a.host.bits()
-                {
+                if !a.is_usable() || a.prefix == a.host.bits() {
                     return None;
                 }
-                Some((network(&a.host, a.prefix), a.prefix, link.name.clone()))
+                let link = snapshot
+                    .links
+                    .iter()
+                    .find(|l| l.index == a.index && self.usable_link(l))?;
+                Some((network(&a.host, a.prefix)?, a.prefix, link.name.clone()))
             })
             .collect())
     }
@@ -315,7 +322,7 @@ impl Network {
                 }
             }
         }
-        Err(absent())
+        Err(missing())
     }
     fn usable_link(&self, link: &Link) -> bool {
         link.flags.contains(LinkFlags::Up)
@@ -328,6 +335,7 @@ impl Network {
         src: Option<&Endpoint>,
         prefix: i32,
     ) -> io::Result<(Endpoint, Endpoint, String)> {
+        let src = src.filter(|s| !s.address.is_unspecified());
         if src.is_some_and(|s| s.family() != dest.family()) {
             return Err(invalid());
         }
@@ -336,7 +344,6 @@ impl Network {
         if prefix != -1 && prefix != i32::from(dest.bits()) {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
-        let src = src.filter(|s| !s.address.is_unspecified());
         let family = dest.family();
         let mut query = RouteMessage::default();
         query.header.address_family = dest.address.into();
@@ -360,7 +367,7 @@ impl Network {
                 RouteNetlinkMessage::NewRoute(info) => Some(info),
                 _ => None,
             })
-            .ok_or_else(absent)?;
+            .ok_or_else(missing)?;
         let unreachable = || io::Error::from_raw_os_error(libc::ENETUNREACH);
         if !matches!(info.header.kind, RouteType::Unicast | RouteType::Local) {
             return Err(unreachable());
@@ -374,7 +381,13 @@ impl Network {
                 _ => (),
             }
         }
-        let snapshot = self.snapshot().await?;
+        let mut snapshot = self.snapshot().await?;
+        // A live FIB query can see a newly created link before the async route
+        // notification worker invalidates the cached snapshot.
+        if index != 0 && !snapshot.links.iter().any(|l| l.index == index) {
+            self.invalidate();
+            snapshot = self.snapshot().await?;
+        }
         let link = snapshot
             .links
             .iter()
@@ -389,18 +402,7 @@ impl Network {
             snapshot
                 .addresses
                 .iter()
-                .find(|a| {
-                    a.index == index
-                        && a.host.family() == family
-                        && !a.flags.intersects(
-                            AddressFlags::Dadfailed
-                                | AddressFlags::Deprecated
-                                | AddressFlags::Tentative,
-                        )
-                        && a.scope < u8::from(AddressScope::Link)
-                        && !a.host.address.is_loopback()
-                        && !a.host.is_link_local()
-                })
+                .find(|a| a.index == index && a.host.family() == family && a.is_usable())
                 .ok_or_else(unreachable)?
                 .host
         };
@@ -453,9 +455,24 @@ mod tests {
         assert_eq!(link.flags, LinkFlags::Up | LinkFlags::Multicast);
         assert_eq!(link.name, "ranet00000029");
         assert_eq!(
-            (link.mtu, link.master, link.group, link.xfrm_if_id),
-            (1400, 3, 17227, Some(41))
+            (
+                link.mtu,
+                link.master,
+                link.group,
+                link.xfrm_if_id,
+                link.xfrm_link
+            ),
+            (1400, 3, 17227, Some(41), 0)
         );
+        let bound = link_payload(vec![LinkAttribute::LinkInfo(vec![
+            LinkInfo::Kind(InfoKind::Xfrm),
+            LinkInfo::Data(InfoData::Xfrm(vec![
+                InfoXfrm::IfId(41),
+                InfoXfrm::Other(DefaultNla::new(IFLA_XFRM_LINK, 9u32.to_ne_bytes().to_vec())),
+            ])),
+        ])]);
+        let bound = Link::parse(&bound).unwrap();
+        assert_eq!((bound.xfrm_if_id, bound.xfrm_link), (Some(41), 9));
     }
 
     #[test]

@@ -55,6 +55,8 @@ fn interface_name(value: &str) -> Result<String, String> {
     }
     Ok(value.to_owned())
 }
+const MAX_IN_FLIGHT: usize = 64;
+
 async fn connection(socket: UnixStream, server: Arc<Server>) -> io::Result<()> {
     let notification = Notification::new()?;
     notification.send(&socket)?;
@@ -79,7 +81,7 @@ async fn connection(socket: UnixStream, server: Arc<Server>) -> io::Result<()> {
                 if let Err(error) = result { break Err(error); }
                 notifying = false;
             },
-            request = requests.next() => match request {
+            request = requests.next(), if tasks.len() < MAX_IN_FLIGHT => match request {
                 Some(Ok(request)) => { tasks.spawn(request.execute(service.clone().serve())); }
                 // Do not log decode errors: a failed frame can contain keys.
                 Some(Err(error)) => {
@@ -110,8 +112,9 @@ fn run() -> io::Result<()> {
     } = Args::parse();
     rustix::process::umask(rustix::fs::Mode::from_bits_retain(0o077));
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
-    // Block termination until Tokio installs its handlers. The same runtime
-    // drives RPCs, signals, Netlink notifications and shutdown cleanup.
+    // Block termination until Tokio installs its handlers. Worker threads
+    // inherit this mask so signals are delivered to the main thread once
+    // handlers are installed inside block_on.
     let mask = Signal::SIGINT | Signal::SIGTERM;
     mask.thread_block()?;
     let listener = transport::listen(&path, gid)?;
@@ -121,7 +124,7 @@ fn run() -> io::Result<()> {
         path.display()
     );
     let server = Arc::new(Server::new(prefix, master_device, mtu, interface_group)?);
-    tokio::runtime::Builder::new_current_thread()
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {

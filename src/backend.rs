@@ -133,6 +133,8 @@ impl<I: InterfaceKernel> Backend<I> {
             || config.hw_offload != HwOffload::No
             || config.cpu != u32::MAX
             || restricted_interface(config.interface.as_deref())
+            || !matches!(config.mode, IpsecMode::Tunnel | IpsecMode::Iptfs)
+            || (config.mode == IpsecMode::Iptfs && config.tfc != 0)
         {
             return Err(unsupported());
         }
@@ -197,7 +199,7 @@ pub fn validate_endpoint(endpoint: Endpoint) -> io::Result<Endpoint> {
     Ok(endpoint)
 }
 pub fn sa_id(id: rpc::SaId) -> io::Result<SaId> {
-    if id.protocol != 50 {
+    if id.protocol != libc::IPPROTO_ESP as u8 {
         return Err(unsupported());
     }
     let s = SaId {
@@ -301,7 +303,7 @@ pub fn policy_config(p: rpc::PolicyConfig) -> io::Result<PolicyData> {
         kind: p.kind,
         prio: p.priority,
         manual_prio: p.manual_priority,
-        // Policy references use addresses and ports, not IPv6 sockaddr metadata.
+        // Policy references use outer addresses, not ports or IPv6 sockaddr metadata.
         src: policy_endpoint(p.src.ok_or_else(invalid)?)?,
         dst: policy_endpoint(p.dst.ok_or_else(invalid)?)?,
         reqid: sa.reqid,
@@ -323,7 +325,7 @@ fn restricted_interface(interface: Option<&str>) -> bool {
 }
 fn policy_endpoint(endpoint: Endpoint) -> io::Result<Endpoint> {
     let endpoint = validate_endpoint(endpoint)?;
-    Ok(Endpoint::new(endpoint.address, endpoint.port))
+    Ok(Endpoint::new(endpoint.address, 0))
 }
 
 #[cfg(test)]

@@ -271,7 +271,9 @@ async fn address_enumeration_flags(
         );
     }
     let subnets = rpc.call(rpc.kernel.list_subnets(ctx())).await.unwrap();
-    assert!(subnets.iter().all(|s| s.interface == "underlay"));
+    assert!(subnets
+        .iter()
+        .all(|s| s.interface == "underlay" && !s.address.is_link_local()));
     rpc.close().await;
 }
 

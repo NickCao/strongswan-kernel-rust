@@ -136,10 +136,14 @@ pub unsafe fn endpoint(host: *mut ffi::host_t) -> Result<api::Endpoint> {
 
 pub unsafe fn optional_endpoint(host: *mut ffi::host_t) -> Result<Option<api::Endpoint>> {
     if host.is_null() {
-        Ok(None)
-    } else {
-        unsafe { endpoint(host) }.map(Some)
+        return Ok(None);
     }
+    // SAFETY: borrow the caller's live host for this conversion only.
+    let borrowed = unsafe { HostRef::from_ptr(host) };
+    if borrowed.family() == libc::AF_UNSPEC {
+        return Ok(None);
+    }
+    borrowed.to_endpoint().map(Some)
 }
 
 foreign_type! {

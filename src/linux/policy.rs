@@ -5,17 +5,16 @@
 use super::{
     iptfs,
     netlink::{Message, Netlink, NlFamily, NlmF},
-    xfrm::{host, id_attrs, message, missing, monotonic_use_time},
+    xfrm::{host, id_attrs, message, monotonic_use_time},
 };
 use crate::{
-    error::invalid,
+    error::{invalid, is_missing, missing},
     model::{Endpoint, Mark, PolicyDirection},
     policy::{ObservedPolicy, PolicyConfig, PolicyKernel, PolicyKey, PolicySpec, PolicyTemplate},
 };
 use ipnet::IpNet;
 use netlink_packet_core::{Nla, Parseable};
 use netlink_packet_xfrm::{self as packet, XfrmAttrs as Attr, XfrmMessage};
-use rustix::net::ipproto;
 use std::io;
 
 fn selector(id: &PolicyKey) -> packet::Selector {
@@ -127,7 +126,7 @@ impl LinuxPolicies {
                 id: packet::Id {
                     daddr: packet::Address::from_ip(&template.dst),
                     spi: template.spi,
-                    proto: ipproto::ESP.as_raw().get() as u8,
+                    proto: libc::IPPROTO_ESP as u8,
                 },
                 saddr: packet::Address::from_ip(&template.src),
                 family: Endpoint::new(template.src, 0).family(),
@@ -225,8 +224,8 @@ impl LinuxPolicies {
     }
     fn observed(policy: packet::policy::ModifyMessage) -> io::Result<ObservedPolicy<PolicyHandle>> {
         let info = &policy.user_policy_info;
-        let (mut mark, mut if_id, mut policy_type) =
-            (Mark::default(), 0, packet::XFRM_POLICY_TYPE_MAIN);
+        let (mut mark, mut if_id, mut policy_type, mut has_sec_ctx) =
+            (Mark::default(), 0, packet::XFRM_POLICY_TYPE_MAIN, false);
         for attr in &policy.nlas {
             match attr {
                 Attr::Mark(value) => {
@@ -237,16 +236,14 @@ impl LinuxPolicies {
                 }
                 Attr::IfId(value) => if_id = *value,
                 Attr::PolicyType(value) => policy_type = value.ptype,
+                Attr::SecurityContext(_) => has_sec_ctx = true,
                 _ => (),
             }
         }
         let representable = info.selector.ifindex == 0
             && info.selector.user == 0
             && policy_type == packet::XFRM_POLICY_TYPE_MAIN
-            && !policy
-                .nlas
-                .iter()
-                .any(|attr| matches!(attr, Attr::SecurityContext(_)));
+            && !has_sec_ctx;
         let id = representable
             .then(|| Self::selector_key(&info.selector, info.direction, mark, if_id).ok())
             .flatten();
@@ -333,9 +330,7 @@ impl PolicyKernel for LinuxPolicies {
         let request = XfrmMessage::DeletePolicy(handle.request());
         match self.socket.ack(&message(NlmF::ACK, &request)).await {
             Ok(()) => Ok(()),
-            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
-                Ok(())
-            }
+            Err(error) if is_missing(&error) => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -508,10 +503,6 @@ mod tests {
             .is_empty());
     }
 
-    fn is_missing(error: &io::Error) -> bool {
-        error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
-    }
-
     #[test]
     fn observations_ignore_usage_metadata_but_preserve_configuration_changes() {
         for (src, dst, prefix) in [
@@ -648,6 +639,12 @@ mod tests {
             different = id.clone();
             different.mark.mask = 0xffff;
             assert!(!keys.contains(&PolicyKey::new(&different).unwrap()));
+            different = id.clone();
+            different.dst.proto = 17;
+            assert_eq!(
+                PolicyKey::new(&different).unwrap_err().raw_os_error(),
+                Some(libc::EINVAL)
+            );
         }
     }
 

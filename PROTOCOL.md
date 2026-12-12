@@ -45,7 +45,7 @@ call `Runtime::block_on()` on charon's calling threads. Concurrent callers
 share its scheduler without serializing whole RPCs under a mutex.
 The plugin creates no threads.
 
-The daemon uses one current-thread Tokio runtime for RPCs, asynchronous Netlink
+The daemon uses a multi-threaded Tokio runtime for RPCs, asynchronous Netlink
 I/O, route and XFRM notification tasks, reconciliation and shutdown cleanup.
 Backend I/O traits return futures. Backend operations are serialized by the
 session's async mutex; the runtime remains active while an operation waits
@@ -142,7 +142,9 @@ audit also runs. Scheduling and lock contention can delay actual execution.
   The controller retains canonical installed configuration and installation
   time. Audits exclude counters, usage and live replay/sequence state.
   Missing or changed established SAs are retired and reported through hard expiry;
-  old keys are never reinstalled. Snapshots include keys and remain in memory.
+  old keys are never reinstalled. Snapshots replace raw SA keys with per-instance
+  keyed digests and zeroize the raw key buffers rather than retaining plaintext
+  keys in memory.
 
 Policy and interface updates may repair an object in place or replace it;
 that choice belongs to the backend. Unwanted, duplicate and unidentified
@@ -155,35 +157,11 @@ This operation cannot update an established SA.
 Acquisition placeholders remain subject to their normal kernel timeout;
 startup, flush and shutdown clear them too.
 
-### Open issue: stale SA deletion after SPI reuse
-
-The daemon's logical SA identity includes the source address and XFRM interface
-ID. For ESP, Linux GETSA/DELSA look up the destination, SPI, protocol, address
-family and mark within a network namespace. `Sas::remove()` deletes the returned
-native handle without checking that its observed logical identity matches the
-request, even when the requested SA is no longer tracked.
-
-A stale removal could therefore delete a replacement in this sequence:
-
-1. SA A expires or otherwise disappears before its pending teardown runs.
-2. SA B reuses A's native lookup key with a different source address or interface
-   ID.
-3. `remove_sa(A)` looks up B and deletes it.
-
-An installed A normally prevents B from sharing that native lookup key, so
-ordinary rekey overlap alone does not establish this sequence. It can be
-constructed through direct RPC operations; reachability through normal
-strongSwan teardown has not been demonstrated. The client does not replay
-requests. This remains an open defensive issue.
-
-Reconciliation retires the missing B and reports hard expiry; it never
-reinstalls old keys or sequence state. Recovery requires fresh negotiation and
-may interrupt traffic.
-
-A follow-up should check the observed logical identity before deleting an
-established SA, with separate handling for larval reservations that lack the
-eventual interface binding. Identity comparison cannot distinguish replacements
-that reuse the entire logical identity.
+`Sas::remove()` and `Sas::query()` verify the observed SA's logical identity
+(including source address and interface ID for established SAs, or the larval
+reservation tuple for unmatured SPIs) before deleting or reporting usage.
+Stale removals for already-retired SAs return without touching a replacement
+that reused the native `(dst, spi, proto, family, mark)` lookup key.
 
 ## Close, failure and shutdown
 
@@ -192,10 +170,13 @@ It flushes SA/SPI state and removes bypasses/global policies.
 A clean close permits a new session on a new connection.
 Connections that never open a session do not cause daemon shutdown.
 
-Unexpected loss of an opened session, failure of an active Netlink notification
-worker or event-queue overflow wakes the daemon's main loop. It stops accepting
-clients, disables mutations and repairs, cleans the global policy/state tables
-and owned interfaces, and exits with an error.
+Unexpected loss of an opened session, unrecoverable failure of an active
+Netlink notification worker or event-queue overflow wakes the daemon's main
+loop. Transient Netlink multicast buffer overruns (`ENOBUFS`) instead
+invalidate cached network state / schedule reconciliation and resubscribe.
+When shutting down, the daemon stops accepting clients, disables mutations and
+repairs, cleans the global policy/state tables and owned interfaces, and exits
+with an error.
 SIGTERM and SIGINT request the same cleanup through Tokio's signal streams;
 successful signal-driven cleanup exits normally.
 

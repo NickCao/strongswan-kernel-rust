@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Desired policy ownership and reconciliation, independent of the device API.
-use crate::{error::invalid, model::*};
+use crate::{
+    error::{invalid, is_missing, missing},
+    model::*,
+};
 use ipnet::IpNet;
 use std::{collections::HashMap, io, net::IpAddr};
-
-fn missing() -> io::Error {
-    io::Error::from_raw_os_error(libc::ENOENT)
-}
 
 /// Canonical policy identity, independent of priority, templates and
 /// device-assigned policy indices.
@@ -25,7 +24,9 @@ pub struct PolicyKey {
 }
 impl PolicyKey {
     pub fn new(id: &PolicyId) -> io::Result<Self> {
-        if id.src.from.family() != id.dst.from.family() {
+        if id.src.from.family() != id.dst.from.family()
+            || (id.src.proto != 0 && id.dst.proto != 0 && id.src.proto != id.dst.proto)
+        {
             return Err(invalid());
         }
         let (src, src_prefix) = id.src.subnet();
@@ -188,14 +189,12 @@ pub trait PolicyKernel: Send {
 pub struct Policies<K: PolicyKernel> {
     kernel: K,
     policies: HashMap<PolicyKey, Vec<PolicyData>>,
-    bypasses: Vec<(PolicyId, PolicyData)>,
 }
 impl<K: PolicyKernel> Policies<K> {
     pub fn new(kernel: K) -> Self {
         Self {
             kernel,
             policies: HashMap::new(),
-            bypasses: Vec::new(),
         }
     }
     async fn repair(
@@ -281,7 +280,6 @@ impl<K: PolicyKernel> Policies<K> {
     /// deletion retries, including after a controller restart.
     pub fn clear(&mut self) {
         self.policies.clear();
-        self.bypasses.clear();
     }
     /// The caller holds the same lock as add/delete throughout observation and
     /// repair, so no stale desired snapshot can outlive a deletion.
@@ -344,7 +342,7 @@ impl<K: PolicyKernel> Policies<K> {
                 mark: Mark::default(),
                 if_id: 0,
             };
-            if self.bypasses.iter().any(|(p, _)| p == &id) {
+            if self.policies.contains_key(&PolicyKey::new(&id)?) {
                 continue;
             }
             let data = PolicyData {
@@ -359,18 +357,13 @@ impl<K: PolicyKernel> Policies<K> {
                 esp: None,
                 forward_icmp: false,
             };
-            self.add_policy(id.clone(), data.clone()).await?;
-            self.bypasses.push((id, data));
+            self.add_policy(id, data).await?;
         }
         Ok(())
     }
     pub fn has_tunnel_policies(&self) -> bool {
         self.policies.keys().any(|key| key.if_id != 0)
     }
-}
-
-fn is_missing(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
 
 #[cfg(test)]
@@ -728,7 +721,7 @@ mod tests {
             .unwrap();
         let writes = policies.kernel.writes;
         policies.clear();
-        assert!(policies.policies.is_empty() && policies.bypasses.is_empty());
+        assert!(policies.policies.is_empty());
         assert_eq!(
             policies.reconcile().await.unwrap_err().raw_os_error(),
             Some(libc::EIO)

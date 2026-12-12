@@ -23,27 +23,20 @@ mod plugin;
 use ffi::{status_t, status_t_FAILED, status_t_NOT_SUPPORTED, status_t_SUCCESS};
 type Result<T> = std::result::Result<T, status_t>;
 
+type RpcResult<T> =
+    std::result::Result<kernel_rust_protocol::Result<T>, kernel_rust_protocol::RpcError>;
+
 // Translate RPC errors only at the strongSwan adapter boundary.
 trait ClientExt {
     fn call<T>(
         &self,
         operation: &str,
-        future: impl std::future::Future<
-            Output = std::result::Result<
-                kernel_rust_protocol::Result<T>,
-                kernel_rust_protocol::RpcError,
-            >,
-        >,
+        future: impl std::future::Future<Output = RpcResult<T>>,
     ) -> Result<T>;
     fn empty(
         &self,
         operation: &str,
-        future: impl std::future::Future<
-            Output = std::result::Result<
-                kernel_rust_protocol::Result<()>,
-                kernel_rust_protocol::RpcError,
-            >,
-        >,
+        future: impl std::future::Future<Output = RpcResult<()>>,
     ) -> status_t {
         self.call(operation, future)
             .map_or_else(|status| status, |_| status_t_SUCCESS)
@@ -53,12 +46,7 @@ impl ClientExt for kernel_rust_protocol::client::Client {
     fn call<T>(
         &self,
         operation: &str,
-        future: impl std::future::Future<
-            Output = std::result::Result<
-                kernel_rust_protocol::Result<T>,
-                kernel_rust_protocol::RpcError,
-            >,
-        >,
+        future: impl std::future::Future<Output = RpcResult<T>>,
     ) -> Result<T> {
         self.request(future).map_err(|error| {
             log_error(operation, &error);

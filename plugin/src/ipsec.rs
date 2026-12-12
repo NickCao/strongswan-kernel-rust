@@ -64,12 +64,13 @@ unsafe extern "C" fn get_spi(
 ) -> status_t {
     let this = unsafe { &*this.cast::<Ipsec>() };
     let operation = || -> Result<()> {
+        let spi = unsafe { spi.as_mut() }.ok_or(status_t_FAILED)?;
         let (src, dst, min, max) = unsafe {
             (
                 host::endpoint(src)?,
                 host::endpoint(dst)?,
-                host::setting_int(c"%s.spi_min", 0xc0000000u32 as i32) as u32,
-                host::setting_int(c"%s.spi_max", 0xcfffffff_u32 as i32) as u32,
+                host::setting_int(c"%s.spi_min", ffi::KERNEL_SPI_MIN as i32) as u32,
+                host::setting_int(c"%s.spi_max", ffi::KERNEL_SPI_MAX as i32) as u32,
             )
         };
         let value = this.client.call(
@@ -78,7 +79,6 @@ unsafe extern "C" fn get_spi(
                 .rpc()
                 .allocate_spi(context::current(), src, dst, protocol, min, max),
         )?;
-        let spi = unsafe { spi.as_mut() }.ok_or(status_t_FAILED)?;
         if value < 256 {
             return Err(status_t_FAILED);
         }
@@ -96,13 +96,13 @@ unsafe extern "C" fn get_cpi(
 ) -> status_t {
     let this = unsafe { &*this.cast::<Ipsec>() };
     status((|| -> Result<()> {
+        let cpi = unsafe { cpi.as_mut() }.ok_or(status_t_FAILED)?;
         let src = unsafe { host::endpoint(src) }?;
         let dst = unsafe { host::endpoint(dst) }?;
         let value = this.client.call(
             "allocate_cpi",
             this.client.rpc().allocate_cpi(context::current(), src, dst),
         )?;
-        let cpi = unsafe { cpi.as_mut() }.ok_or(status_t_FAILED)?;
         *cpi = value.to_be();
         Ok(())
     })())
@@ -115,8 +115,8 @@ unsafe extern "C" fn add_sa(
 ) -> status_t {
     let this = unsafe { &*this.cast::<Ipsec>() };
     let operation = || -> Result<()> {
-        let d = unsafe { &*data };
-        let id = unsafe { sa_id(&*id) }?;
+        let d = unsafe { data.as_ref() }.ok_or(status_t_FAILED)?;
+        let id = unsafe { sa_id(id.as_ref().ok_or(status_t_FAILED)?) }?;
         let encryption = unsafe {
             host::algorithm(
                 d.enc_alg,
@@ -192,8 +192,8 @@ unsafe extern "C" fn update_sa(
 ) -> status_t {
     let this = unsafe { &*this.cast::<Ipsec>() };
     status((|| -> Result<()> {
-        let d = unsafe { &*data };
-        let id = unsafe { sa_id(&*id) }?;
+        let d = unsafe { data.as_ref() }.ok_or(status_t_FAILED)?;
+        let id = unsafe { sa_id(id.as_ref().ok_or(status_t_FAILED)?) }?;
         let config = api::SaUpdate {
             mode: d.mode.into(),
             cpi: u16::from_be(d.cpi),
@@ -227,8 +227,8 @@ unsafe extern "C" fn query_sa(
 ) -> status_t {
     let this = unsafe { &*this.cast::<Ipsec>() };
     let operation = || -> Result<()> {
-        let id = unsafe { sa_id(&*id) }?;
-        let cpi = u16::from_be(unsafe { (*data).cpi });
+        let id = unsafe { sa_id(id.as_ref().ok_or(status_t_FAILED)?) }?;
+        let cpi = u16::from_be(unsafe { data.as_ref() }.ok_or(status_t_FAILED)?.cpi);
         let reply = this.client.call(
             "query_sa",
             this.client.rpc().query_sa(context::current(), id, cpi),
@@ -255,8 +255,8 @@ unsafe extern "C" fn del_sa(
 ) -> status_t {
     let this = unsafe { &*this.cast::<Ipsec>() };
     let operation = || -> Result<()> {
-        let id = unsafe { sa_id(&*id) }?;
-        let cpi = u16::from_be(unsafe { (*data).cpi });
+        let id = unsafe { sa_id(id.as_ref().ok_or(status_t_FAILED)?) }?;
+        let cpi = u16::from_be(unsafe { data.as_ref() }.ok_or(status_t_FAILED)?.cpi);
         this.client.call(
             "remove_sa",
             this.client.rpc().remove_sa(context::current(), id, cpi),
@@ -328,8 +328,8 @@ unsafe extern "C" fn add_policy(
 ) -> status_t {
     let this = unsafe { &*this.cast::<Ipsec>() };
     let operation = || -> Result<()> {
-        let id = unsafe { policy_id(&*id) }?;
-        let config = unsafe { policy_config(&*data) }?;
+        let id = unsafe { policy_id(id.as_ref().ok_or(status_t_FAILED)?) }?;
+        let config = unsafe { policy_config(data.as_ref().ok_or(status_t_FAILED)?) }?;
         this.client.call(
             "install_policy",
             this.client
@@ -348,8 +348,8 @@ unsafe extern "C" fn del_policy(
 ) -> status_t {
     let this = unsafe { &*this.cast::<Ipsec>() };
     let operation = || -> Result<()> {
-        let id = unsafe { policy_id(&*id) }?;
-        let config = unsafe { policy_config(&*data) }?;
+        let id = unsafe { policy_id(id.as_ref().ok_or(status_t_FAILED)?) }?;
+        let config = unsafe { policy_config(data.as_ref().ok_or(status_t_FAILED)?) }?;
         this.client.call(
             "remove_policy",
             this.client
@@ -369,7 +369,7 @@ unsafe extern "C" fn query_policy(
 ) -> status_t {
     let this = unsafe { &*this.cast::<Ipsec>() };
     let operation = || -> Result<()> {
-        let id = unsafe { policy_id(&*id) }?;
+        let id = unsafe { policy_id(id.as_ref().ok_or(status_t_FAILED)?) }?;
         let last = last_use(this.client.call(
             "query_policy",
             this.client.rpc().query_policy(context::current(), id),
@@ -406,13 +406,18 @@ unsafe extern "C" fn bypass_socket(this: *mut ffi::kernel_ipsec_t, fd: i32, fami
         _ => return false,
     };
     let Ok(port) = port else { return false };
-    port >= 1024
-        && this.client.empty(
-            "bypass_port",
-            this.client
-                .rpc()
-                .bypass_port(context::current(), family as u16, port),
-        ) == status_t_SUCCESS
+    if port < 1024 {
+        crate::log(&format!(
+            "bypass_socket: refusing privileged UDP port {port} (configure ports >= 1024)"
+        ));
+        return false;
+    }
+    this.client.empty(
+        "bypass_port",
+        this.client
+            .rpc()
+            .bypass_port(context::current(), family as u16, port),
+    ) == status_t_SUCCESS
 }
 
 unsafe extern "C" fn enable_udp_decap(

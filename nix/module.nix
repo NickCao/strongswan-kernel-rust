@@ -72,12 +72,13 @@ in
       '';
     };
     masterDevice = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.nullOr lib.types.str;
       default = "gravity";
       description = ''
         Existing master interface, usually a VRF, for daemon-owned XFRM
-        interfaces. It must exist before the first SA or trap policy is installed.
-        The daemon manages attachment, but does not create or remove the master.
+        interfaces. When set, it must exist before the first SA or trap policy
+        is installed. The daemon manages attachment, but does not create or
+        remove the master. Set to null to leave interfaces without a master.
       '';
     };
   };
@@ -129,19 +130,23 @@ in
         Type = "notify";
         Restart = "always";
         RestartSec = "2s";
-        ExecStart = lib.escapeShellArgs [
-          "${cfg.package}/bin/charon-kernel-daemon"
-          "--group"
-          cfg.group
-          "--mtu"
-          (toString cfg.mtu)
-          "--ifname-prefix"
-          cfg.interfaceNamePrefix
-          "--interface-group"
-          (toString cfg.interfaceGroup)
-          "--master-device"
-          cfg.masterDevice
-        ];
+        ExecStart = lib.escapeShellArgs (
+          [
+            "${cfg.package}/bin/charon-kernel-daemon"
+            "--group"
+            cfg.group
+            "--mtu"
+            (toString cfg.mtu)
+            "--ifname-prefix"
+            cfg.interfaceNamePrefix
+            "--interface-group"
+            (toString cfg.interfaceGroup)
+          ]
+          ++ lib.optionals (cfg.masterDevice != null) [
+            "--master-device"
+            cfg.masterDevice
+          ]
+        );
         RuntimeDirectory = "charon-kernel";
         DynamicUser = true;
         User = "charon-kernel";
